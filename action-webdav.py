@@ -1,13 +1,16 @@
+import io
+import logging
 import os
 import sys
+from tempfile import TemporaryDirectory
+
+import requests
 from dateutil import parser
-from librosa import ex
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from webdav3 import exceptions as dav_errors
 from webdav3.client import Client
-from webdav3.exceptions import MethodNotSupported
 from webdav3.urn import Urn
-from importlib import reload
-import logging
-import io
 
 sys.path.append('notion-query')
 import notion
@@ -18,6 +21,8 @@ from settings import page_filters, block_filters, date_property, webdav_outdir, 
 # initialize logging
 log_stream = io.StringIO()
 logging.basicConfig(stream=log_stream, level=logging.INFO, format='%(asctime)s - %(message)s')
+# Connection retry warnings can include the full signed download URL.
+logging.getLogger('urllib3.connectionpool').setLevel(logging.ERROR)
 log = logging.getLogger()
 log.info('*************** JOB BEGINS ***************')
 
@@ -26,7 +31,6 @@ q = Query()
 q.set_token(os.getenv('NOTION_TOKEN'))  # Use environment variable for Notion token
 
 database_id = os.getenv('DATABASE_ID')  # Set database ID as an environment variable
-outdir = './data'
 
 # Step 1: Configure WebDAV client with check disabled and environment variables
 
@@ -34,79 +38,104 @@ options = {
     'webdav_hostname': os.getenv('WEBDAV_HOSTNAME'),
     'webdav_login': os.getenv('WEBDAV_LOGIN'),
     'webdav_password': os.getenv('WEBDAV_PASSWORD'),
+    'webdav_timeout': 120,
     'disable_check': True
 }
+
+def enable_retries(session):
+    # The adapter can rewind the seekable file passed by webdavclient3 on PUT.
+    retry = Retry(
+        total=2, backoff_factor=1, raise_on_status=False,
+        allowed_methods={'GET', 'PUT', 'PROPFIND'},
+        status_forcelist={408, 423, 429, 500, 502, 503, 504},
+    )
+    for scheme in ('https://', 'http://'):
+        session.mount(scheme, HTTPAdapter(max_retries=retry))
 
 # Overwrite Client to avoid using 'info' method, which is not supported by Koofr
 class CustomWebDAVClient(Client):
     def download_file(self, remote_path, local_path):
         urn = Urn(remote_path)
-        with open(local_path, 'wb') as local_file:
-            response = self.execute_request('download', urn.quote())
-            for block in response.iter_content(chunk_size=self.chunk_size):
-                local_file.write(block)
+        with self.execute_request('download', urn.quote()) as response:
+            save_download(response, local_path)
 
-# Initialize and use CustomWebDAVClient instead of Client
 client = CustomWebDAVClient(options)
-# client = Client(options)
+enable_retries(client.session)
+image_session = requests.Session()
+enable_retries(image_session)
 
 # Step 2: Define helper functions
+
+def report_failure(operation, error):
+    # Avoid logging raw exceptions, which can contain credentials, URLs and response bodies.
+    if isinstance(error, dav_errors.ConnectionException):
+        error = error.exception
+    status = {
+        dav_errors.RemoteResourceNotFound: 404,
+        dav_errors.MethodNotSupported: 405,
+        dav_errors.ResourceLocked: 423,
+        dav_errors.NotEnoughSpace: 507,
+    }.get(type(error))
+    hint = ''
+    if isinstance(error, dav_errors.ResponseErrorCode):
+        status = error.code
+        # Only emit fixed categories, even if the response echoes private data.
+        body = error.message[:4096].lower()
+        for text, category in (
+            (b'quota', 'quota'), (b'transfer limit', 'transfer limit'),
+            (b'read-only', 'read-only'), (b'readonly', 'read-only'),
+            (b'invalid_grant', 'invalid grant'), (b'expired', 'expiry'),
+            (b'accessdenied', 'access denied'), (b'access denied', 'access denied'),
+            (b'rate limit', 'rate limit'),
+        ):
+            if text in body:
+                hint = f' Server response mentions {category}.'
+                break
+    elif isinstance(error, requests.RequestException) and error.response is not None:
+        status = error.response.status_code
+    detail = f'HTTP {status}' if status else type(error).__name__
+    message = f'{operation} ({detail}) failed.{hint}'
+    log.error(message)
+    print(f'::warning::{message}', flush=True)
+
+def save_download(response, path):
+    if response.status_code != 200:
+        raise requests.HTTPError(response=response)
+    with open(path, 'wb') as output:
+        for chunk in response.iter_content(chunk_size=65536):
+            output.write(chunk)
 
 def list_webdav_directory(remote_path):
     try:
         return client.list(remote_path, get_info=True)
     except Exception as e:
-        log.error(f'ERROR failed to list directory: {e}')
-        return []
+        report_failure('WebDAV directory PROPFIND', e)
+        raise SystemExit('Cannot list WebDAV destination. Sync stopped before making changes.') from None
 
-def upload_file_to_webdav(local_path, remote_path):
+def upload_file_to_webdav(local_path, remote_path, label):
     try:
         client.upload_sync(remote_path=remote_path, local_path=local_path)
-        log.info(f'UPLOADED {local_path} to {remote_path}')
+        log.info(f'UPLOADED {remote_path}')
         return True
     except Exception as e:
-        log.error(f'ERROR failed to upload {local_path} to {remote_path}: {e}')
-        if isinstance(e, MethodNotSupported):
-            print('::warning::WebDAV rejected PUT (HTTP 405). Check write access to the destination.')
-        return False
-
-def download_file_from_webdav(remote_path, local_path):
-    try:
-        client.download_file(remote_path=remote_path, local_path=local_path)
-        log.info(f'DOWNLOADED {remote_path} to {local_path}')
-        return True
-    except Exception as e:
-        log.error(f'ERROR failed to download {remote_path} to {local_path} from WebDAV: {e}')
+        report_failure(f'{label} WebDAV PUT', e)
+        log.error(f'Failed to upload {remote_path}')
         return False
 
 def append_log_to_webdav():
     remote_log_path = os.path.join(webdav_outdir, webdav_logname)
-    local_log_path = os.path.join('/tmp', webdav_logname)
-
-    # Step 1: Attempt to download the existing log file from WebDAV
-    success = download_file_from_webdav(remote_log_path, local_log_path)
-    if success:
-        with open(local_log_path, 'r') as f:
-            existing_log = f.read()
-    if not success: 
-        log.warning(f'WARNING failed to download existing log from WebDAV; creating a new log file.')
-        existing_log = ''  # Start with an empty log if download fails
-
-    # Step 2: Read new log entries and combine with the existing log
-    log.info(f'Uploading appened log to {remote_log_path}...')
-    new_log_entries = log_stream.getvalue()
-    combined_log = existing_log + new_log_entries
-
-    # Step 3: Write combined log to the local file
-    with open(local_log_path, 'w') as f:
-        f.write(combined_log)
-
-    # Step 4: Upload the updated log file back to WebDAV
-    uploaded = upload_file_to_webdav(local_log_path, remote_log_path)
-
-    # Clean up the temporary local file
-    os.remove(local_log_path)
-    return uploaded
+    with TemporaryDirectory() as folder:
+        local_log_path = os.path.join(folder, 'workflow.log')
+        try:
+            client.download_file(remote_log_path, local_log_path)
+        except dav_errors.RemoteResourceNotFound:
+            pass  # Only a confirmed 404 permits starting a new log.
+        except Exception as e:
+            report_failure('Log WebDAV GET', e)
+            return
+        with open(local_log_path, 'a', encoding='utf-8') as f:
+            f.write(log_stream.getvalue())
+        upload_file_to_webdav(local_log_path, remote_log_path, 'Log')
 
 # Step 3: Fetch Notion image information
 
@@ -152,29 +181,36 @@ remote_file_times_dict = dict(zip(remote_file_names, remote_file_times))
 # (a) Upload new or modified files
 count_uploaded = 0
 count_skipped = 0
-count_failed = 0
-for file_name, file_url, file_time in zip(file_names, file_urls, file_times):
+failed_downloads = 0
+failed_uploads = 0
+for index, (file_name, file_url, file_time) in enumerate(zip(file_names, file_urls, file_times), 1):
     if file_name in remote_file_times_dict and file_time <= remote_file_times_dict[file_name]:
         count_skipped += 1
         continue
 
     # PUT creates or replaces the file. A preliminary DELETE can fail with 405
     # or lose the old image if the replacement cannot be downloaded.
-    local_path = notion.download_file(file_name, file_url, '/tmp', verbose=False)
-    if local_path is None:
-        log.error(f'ERROR failed to download {file_name} from Notion')
-        count_failed += 1
-        continue
-    remote_path = os.path.join(webdav_outdir, file_name)
-    try:
-        if upload_file_to_webdav(local_path, remote_path):
+    action = 'update' if file_name in remote_file_times_dict else 'create'
+    label = f'Image {index} {action}'
+    with TemporaryDirectory() as folder:
+        local_path = os.path.join(folder, 'image')
+        try:
+            # The submodule's download_file discards HTTP error codes.
+            with image_session.get(file_url, stream=True, timeout=(15, 120)) as response:
+                save_download(response, local_path)
+        except (requests.RequestException, OSError) as e:
+            report_failure(f'{label} Notion file GET', e)
+            log.error(f'Failed to download {file_name}')
+            failed_downloads += 1
+            continue
+        remote_path = os.path.join(webdav_outdir, file_name)
+        if upload_file_to_webdav(local_path, remote_path, label):
             count_uploaded += 1
         else:
-            count_failed += 1
-    finally:
-        os.remove(local_path)
+            failed_uploads += 1
 
 # (b) Keep old names if a renamed image failed to transfer.
+count_failed = failed_downloads + failed_uploads
 count_deleted = 0
 count_rejected = 0
 if count_failed:
@@ -188,11 +224,12 @@ else:
             client.clean(remote_path)
             log.info(f'REMOVED {remote_path}')
             count_deleted += 1
-        except MethodNotSupported:
+        except dav_errors.MethodNotSupported:
             log.warning(f'WebDAV rejected DELETE (HTTP 405) for {remote_path}')
             count_rejected += 1
         except Exception as e:
-            log.error(f'ERROR failed to delete {remote_path}: {e}')
+            report_failure('Obsolete image WebDAV DELETE', e)
+            log.error(f'Failed to delete {remote_path}')
 
 if count_rejected:
     print(f'::warning::WebDAV rejected DELETE (HTTP 405) for {count_rejected} obsolete image(s). '
@@ -200,12 +237,12 @@ if count_rejected:
 
 # finalize job
 summary = (f'Summary: Skipped {count_skipped} files; uploaded {count_uploaded} files; '
-           f'removed {count_deleted} files; failed {count_failed} image transfers.')
+           f'removed {count_deleted} files; failed {count_failed} image transfers '
+           f'({failed_downloads} downloads, {failed_uploads} uploads).')
 log.info(summary)
 log.info('**************** JOB ENDS ****************')
 log.info('')
-print(summary)
-if not append_log_to_webdav():
-    print('::warning::Failed to upload the WebDAV log.')
+print(summary, flush=True)
+append_log_to_webdav()
 if count_failed:
     raise SystemExit('Image transfer failed. WebDAV cleanup was skipped to preserve existing files.')
