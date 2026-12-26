@@ -3,6 +3,7 @@ import sys
 from dateutil import parser
 from librosa import ex
 from webdav3.client import Client
+from webdav3.exceptions import MethodNotSupported
 from webdav3.urn import Urn
 from importlib import reload
 import logging
@@ -61,10 +62,12 @@ def list_webdav_directory(remote_path):
 def upload_file_to_webdav(local_path, remote_path):
     try:
         client.upload_sync(remote_path=remote_path, local_path=local_path)
-        log.info(f'ADDED {local_path} to {remote_path}')
+        log.info(f'UPLOADED {local_path} to {remote_path}')
         return True
     except Exception as e:
-        log.error(f'ERROR failed to add {local_path} to {remote_path}: {e}')
+        log.error(f'ERROR failed to upload {local_path} to {remote_path}: {e}')
+        if isinstance(e, MethodNotSupported):
+            print('::warning::WebDAV rejected PUT (HTTP 405). Check write access to the destination.')
         return False
 
 def download_file_from_webdav(remote_path, local_path):
@@ -74,15 +77,6 @@ def download_file_from_webdav(remote_path, local_path):
         return True
     except Exception as e:
         log.error(f'ERROR failed to download {remote_path} to {local_path} from WebDAV: {e}')
-        return False
-
-def delete_file_from_webdav(remote_path):
-    try:
-        client.clean(remote_path)
-        log.info(f'REMOVED {remote_path}')
-        return True
-    except Exception as e:
-        log.error(f'ERROR failed to delete {remote_path}: {e}')
         return False
 
 def append_log_to_webdav():
@@ -108,10 +102,11 @@ def append_log_to_webdav():
         f.write(combined_log)
 
     # Step 4: Upload the updated log file back to WebDAV
-    upload_file_to_webdav(local_log_path, remote_log_path)
+    uploaded = upload_file_to_webdav(local_log_path, remote_log_path)
 
     # Clean up the temporary local file
     os.remove(local_log_path)
+    return uploaded
 
 # Step 3: Fetch Notion image information
 
@@ -157,37 +152,60 @@ remote_file_times_dict = dict(zip(remote_file_names, remote_file_times))
 # (a) Upload new or modified files
 count_uploaded = 0
 count_skipped = 0
+count_failed = 0
 for file_name, file_url, file_time in zip(file_names, file_urls, file_times):
-    remote_path = os.path.join(webdav_outdir, file_name)
-    needs_update = file_name not in remote_file_names or file_time > remote_file_times_dict.get(file_name)
-    if needs_update:
-        if file_name in remote_file_names:
-            client.clean(remote_path)  # Remove outdated file on WebDAV
-        local_path = os.path.join('/tmp', file_name)  # Temporary local storage
-        outpath = notion.download_file(file_name, file_url, '/tmp', verbose=False)
-        # respond to error
-        if outpath is None: 
-            log.warning(f"WARNING failed to download {file_name} from Notion")
-            count_skipped += 1
-            continue
-        success = upload_file_to_webdav(local_path, remote_path)
-        if success: count_uploaded += 1
-        os.remove(local_path)  # Clean up temporary file after upload
-    else: 
-        # log.info(f'SKIPPED {remote_path} because it already exists')
+    if file_name in remote_file_times_dict and file_time <= remote_file_times_dict[file_name]:
         count_skipped += 1
+        continue
 
-# (b) Delete files in WebDAV that are not in Notion
+    # PUT creates or replaces the file. A preliminary DELETE can fail with 405
+    # or lose the old image if the replacement cannot be downloaded.
+    local_path = notion.download_file(file_name, file_url, '/tmp', verbose=False)
+    if local_path is None:
+        log.error(f'ERROR failed to download {file_name} from Notion')
+        count_failed += 1
+        continue
+    remote_path = os.path.join(webdav_outdir, file_name)
+    try:
+        if upload_file_to_webdav(local_path, remote_path):
+            count_uploaded += 1
+        else:
+            count_failed += 1
+    finally:
+        os.remove(local_path)
+
+# (b) Keep old names if a renamed image failed to transfer.
 count_deleted = 0
-for remote_file_name in remote_file_names:
-    if remote_file_name not in file_names:
+count_rejected = 0
+if count_failed:
+    log.warning('Skipping WebDAV cleanup because image transfers failed.')
+else:
+    for remote_file_name in remote_file_names:
+        if remote_file_name in file_names:
+            continue
         remote_path = os.path.join(webdav_outdir, remote_file_name)
-        success = delete_file_from_webdav(remote_path)
-        if success: count_deleted += 1
+        try:
+            client.clean(remote_path)
+            log.info(f'REMOVED {remote_path}')
+            count_deleted += 1
+        except MethodNotSupported:
+            log.warning(f'WebDAV rejected DELETE (HTTP 405) for {remote_path}')
+            count_rejected += 1
+        except Exception as e:
+            log.error(f'ERROR failed to delete {remote_path}: {e}')
+
+if count_rejected:
+    print(f'::warning::WebDAV rejected DELETE (HTTP 405) for {count_rejected} obsolete image(s). '
+          'Those files remain on the server.')
 
 # finalize job
-log.info(f'Summary: Skipped {count_skipped} files; added {count_uploaded} files; removed {count_deleted} files.')
+summary = (f'Summary: Skipped {count_skipped} files; uploaded {count_uploaded} files; '
+           f'removed {count_deleted} files; failed {count_failed} image transfers.')
+log.info(summary)
 log.info('**************** JOB ENDS ****************')
 log.info('')
-append_log_to_webdav()
-print(f'Summary: Skipped {count_skipped} files; added {count_uploaded} files; removed {count_deleted} files. Log appended to {webdav_logname}.')
+print(summary)
+if not append_log_to_webdav():
+    print('::warning::Failed to upload the WebDAV log.')
+if count_failed:
+    raise SystemExit('Image transfer failed. WebDAV cleanup was skipped to preserve existing files.')
