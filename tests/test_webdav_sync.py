@@ -38,6 +38,8 @@ class WebDAVSyncTests(unittest.TestCase):
         self.delete_status = 405
         self.log_status = {"GET": 200, "PUT": 204}
         self.log_requests = []
+        self.broken_streams = 0
+        self.uploaded_log = None
         self.output = io.StringIO()
 
     def request(self, method, url, data=None, **kwargs):
@@ -54,10 +56,20 @@ class WebDAVSyncTests(unittest.TestCase):
         elif url.endswith(".log"):
             self.log_requests.append(method)
             response.status_code = self.log_status[method]
+            if method == "GET" and self.broken_streams:
+                self.broken_streams -= 1
+                response.status_code = 200
+                response.iter_content = self.broken_log
+            elif method == "PUT":
+                self.uploaded_log = data.read()
         else:
             self.requests.append((method, url.rsplit("/", 1)[-1], data.read() if data else None))
             response.status_code = self.delete_status if method == "DELETE" else self.put_status
         return response
+
+    def broken_log(self, chunk_size):
+        yield b"partial content"
+        raise requests.exceptions.ChunkedEncodingError("private")
 
     def run_sync(self, images):
         modules = {
@@ -135,6 +147,31 @@ class WebDAVSyncTests(unittest.TestCase):
         self.log_status["GET"] = 404
         self.run_sync([])
         self.assertEqual(self.log_requests, ["GET", "PUT"])
+
+    @patch("time.sleep")
+    def test_broken_log_stream_restarts_from_scratch(self, sleep):
+        self.broken_streams = 1
+        self.run_sync([])
+        self.assertEqual(self.log_requests, ["GET", "GET", "PUT"])
+        self.assertTrue(self.uploaded_log.startswith(b"private response body"))
+        self.assertNotIn(b"partial content", self.uploaded_log)
+        sleep.assert_called_once_with(1)
+
+    @patch("time.sleep")
+    def test_repeatedly_broken_log_never_replaces_original(self, sleep):
+        self.broken_streams = 3
+        self.run_sync([])
+        self.assertEqual(self.log_requests, ["GET"] * 3)
+        self.assertIn("Log WebDAV GET (ChunkedEncodingError)", self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch("time.sleep")
+    def test_later_404_cannot_promote_a_partial_log(self, sleep):
+        self.broken_streams = 1
+        self.log_status["GET"] = 404
+        self.run_sync([])
+        self.assertEqual(self.log_requests, ["GET", "GET"])
 
     def test_failed_listing_stops_all_writes(self):
         with self.assertRaisesRegex(SystemExit, "Cannot list"):

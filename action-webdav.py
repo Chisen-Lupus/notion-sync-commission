@@ -2,6 +2,7 @@ import io
 import logging
 import os
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 import requests
@@ -56,8 +57,7 @@ def enable_retries(session):
 class CustomWebDAVClient(Client):
     def download_file(self, remote_path, local_path):
         urn = Urn(remote_path)
-        with self.execute_request('download', urn.quote()) as response:
-            save_download(response, local_path)
+        save_download(lambda: self.execute_request('download', urn.quote()), local_path)
 
 client = CustomWebDAVClient(options)
 enable_retries(client.session)
@@ -98,12 +98,22 @@ def report_failure(operation, error):
     log.error(message)
     print(f'::warning::{message}', flush=True)
 
-def save_download(response, path):
-    if response.status_code != 200:
-        raise requests.HTTPError(response=response)
-    with open(path, 'wb') as output:
-        for chunk in response.iter_content(chunk_size=65536):
-            output.write(chunk)
+def save_download(open_response, path):
+    # Adapter retries end at the response headers. A broken stream needs a fresh
+    # GET and a truncated local file, or we could append to an incomplete log.
+    for attempt in range(3):
+        try:
+            with open_response() as response:
+                if response.status_code != 200:
+                    raise requests.HTTPError(response=response)
+                with open(path, 'wb') as output:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        output.write(chunk)
+            return
+        except requests.exceptions.ChunkedEncodingError:
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
 
 def list_webdav_directory(remote_path):
     try:
@@ -128,8 +138,11 @@ def append_log_to_webdav():
         local_log_path = os.path.join(folder, 'workflow.log')
         try:
             client.download_file(remote_log_path, local_log_path)
-        except dav_errors.RemoteResourceNotFound:
-            pass  # Only a confirmed 404 permits starting a new log.
+        except dav_errors.RemoteResourceNotFound as e:
+            if os.path.exists(local_log_path):
+                # An earlier GET already received part of an existing log.
+                report_failure('Log WebDAV GET retry', e)
+                return
         except Exception as e:
             report_failure('Log WebDAV GET', e)
             return
@@ -196,8 +209,7 @@ for index, (file_name, file_url, file_time) in enumerate(zip(file_names, file_ur
         local_path = os.path.join(folder, 'image')
         try:
             # The submodule's download_file discards HTTP error codes.
-            with image_session.get(file_url, stream=True, timeout=(15, 120)) as response:
-                save_download(response, local_path)
+            save_download(lambda: image_session.get(file_url, stream=True, timeout=(15, 120)), local_path)
         except (requests.RequestException, OSError) as e:
             report_failure(f'{label} Notion file GET', e)
             log.error(f'Failed to download {file_name}')
