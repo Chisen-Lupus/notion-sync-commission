@@ -1,0 +1,10 @@
+secrets.env
+secrets.env.*
+!secrets.env.example
+.history/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.pytest_cache/
+.tmp_*

@@ -1,4 +1,4 @@
-"""Notion queries with bounded rate-limit retries and complete pagination."""
+"""Read-only Notion queries with bounded retries and complete pagination."""
 
 import logging
 import math
@@ -9,6 +9,10 @@ from notion import Query as BaseQuery
 
 
 class Query(BaseQuery):
+    def __init__(self, token=None):
+        super().__init__(token)
+        self.session = requests.Session()
+
     def set_token(self, token):
         super().set_token(token)
         self._headers = {
@@ -17,36 +21,45 @@ class Query(BaseQuery):
             "Notion-Version": "2022-06-28",
         }
 
-    def _request(self, method, url, **kwargs):
-        for attempt in range(6):
-            response = requests.request(
-                method, url, headers=self._headers, timeout=60, **kwargs
-            )
-            if response.status_code == 200:
-                return response.json()
-            if response.status_code != 429 or attempt == 5:
-                raise RuntimeError(
-                    f"Notion API {method} {url} failed: "
-                    f"{response.status_code} {response.text}"
-                )
-            delay = response.headers.get("Retry-After")
-            if delay is None:
-                try:
-                    delay = response.json().get("additional_data", {}).get("retry_after")
-                except (ValueError, AttributeError):
-                    delay = None
+    @staticmethod
+    def _retry_delay(response, attempt):
+        delay = response.headers.get("Retry-After")
+        if delay is None and response.status_code == 429:
             try:
-                delay = float(delay)
-                if not math.isfinite(delay) or delay < 0:
-                    raise ValueError("Invalid retry delay")
-            except (TypeError, ValueError):
+                delay = response.json().get("additional_data", {}).get("retry_after")
+            except (ValueError, AttributeError):
+                pass
+        try:
+            delay = float(delay)
+            if math.isfinite(delay) and delay >= 0:
+                return max(1, delay)
+        except (TypeError, ValueError):
+            pass
+        return 2 ** attempt
+
+    def _request(self, method, url, **kwargs):
+        # Both endpoints are reads, including POST /databases/{id}/query.
+        for attempt in range(6):
+            try:
+                response = self.session.request(
+                    method, url, headers=self._headers, timeout=(15, 60), **kwargs
+                )
+            except (requests.Timeout, requests.ConnectionError,
+                    requests.exceptions.ChunkedEncodingError) as error:
+                reason = type(error).__name__
                 delay = 2 ** attempt
-            delay = max(1, delay)
-            logging.warning(
-                "Notion API rate limited; retry %s/5 in %s seconds", attempt + 1, delay
-            )
-            # The workflow also captures stdout, unlike the in-memory WebDAV log.
-            print(f"Notion API rate limited; retry {attempt + 1}/5 in {delay:g} seconds", flush=True)
+            else:
+                if response.status_code == 200:
+                    return response.json()
+                reason = f"HTTP {response.status_code}"
+                if response.status_code not in (408, 429, 500, 502, 503, 504):
+                    raise RuntimeError(f"Notion API {method} failed ({reason})")
+                delay = self._retry_delay(response, attempt)
+            if attempt == 5:
+                raise RuntimeError(f"Notion API {method} failed after 5 retries ({reason})")
+            message = f"Notion API {method} {reason}. Retry {attempt + 1}/5 in {delay:g} seconds."
+            logging.warning(message)
+            print(message, flush=True)
             time.sleep(delay)
 
     def get_pages(self, num_pages=None, database_id=None, filters=None):

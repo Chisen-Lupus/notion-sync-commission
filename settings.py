@@ -13,7 +13,7 @@ block_filters = {
     'type': 'image'
 }
 
-# 默认需要数据库中有一个日期tag加进文件名, 所以需要这个tag在数据库中的名称. 如果文件名中不想要日期的话就手动改一下action-webdav.py吧.
+# 文件名使用的日期属性
 
 date_property = '更新日期'
 
@@ -21,10 +21,10 @@ date_property = '更新日期'
 
 name_property = 'Name'
 
-# 需要同步的文件夹在WebDAV文件夹中的位置
+# 已存在的 OneDrive 文件夹，路径从本人网盘的根目录算起。
 
-webdav_outdir = '/SWAP/Commissions/'
+onedrive_outdir = '/SWAP/Commissions/'
 
 # 日志的位置
 
-webdav_logname = 'workflow.log'
+onedrive_logname = 'workflow.log'

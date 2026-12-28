@@ -26,7 +26,8 @@ def response(status=200, data=None, headers=None):
 class QueryTests(unittest.TestCase):
     def setUp(self):
         self.query = notion_client.Query("test-token")
-        self.request = patch.object(notion_client.requests, "request").start()
+        self.addCleanup(self.query.session.close)
+        self.request = patch.object(self.query.session, "request").start()
         self.sleep = patch.object(notion_client.time, "sleep").start()
         self.addCleanup(patch.stopall)
 
@@ -60,6 +61,41 @@ class QueryTests(unittest.TestCase):
             self.query.get_pages(database_id="db")
         self.sleep.assert_not_called()
         self.request.assert_called_once()
+
+    def test_timeout_retries_current_block_page_without_duplicate_results(self):
+        self.request.side_effect = [
+            response(data={"results": [{"id": 1}], "has_more": True, "next_cursor": "cursor"}),
+            notion_client.requests.ReadTimeout("private"),
+            response(data={"results": [{"id": 2}], "has_more": False}),
+        ]
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self.query.get_blocks("page"), [{"id": 1}, {"id": 2}])
+        self.assertNotIn("private", str(logs.output))
+        self.assertEqual(self.request.call_count, 3)
+        self.assertEqual(self.request.call_args_list[1], self.request.call_args_list[2])
+        self.assertEqual(self.request.call_args.kwargs["params"]["start_cursor"], "cursor")
+        self.sleep.assert_called_once_with(1)
+
+    def test_transient_database_query_failure_respects_retry_after(self):
+        self.request.side_effect = [
+            response(503, headers={"Retry-After": "3"}),
+            notion_client.requests.ConnectionError("private"),
+            response(data={"results": [{"id": 1}], "has_more": False}),
+        ]
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.query.get_pages(database_id="db"), [{"id": 1}])
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [3, 2])
+
+    def test_repeated_read_timeout_never_returns_partial_listing(self):
+        self.request.side_effect = [
+            response(data={"results": [{"id": 1}], "has_more": True, "next_cursor": "cursor"}),
+            *[notion_client.requests.ReadTimeout("private") for _ in range(6)],
+        ]
+        with self.assertLogs(level="WARNING"), self.assertRaisesRegex(RuntimeError, "ReadTimeout") as error:
+            self.query.get_blocks("page")
+        self.assertNotIn("private", str(error.exception))
+        self.assertEqual(self.request.call_count, 7)
+        self.assertEqual(self.sleep.call_count, 5)
 
     def test_both_endpoints_paginate(self):
         for method, kwargs, argument in [
