@@ -89,6 +89,14 @@ python3 sync.py --dry-run --full-scan
 
 [工作流](.github/workflows/onedrive_sync.yml) 每日 UTC 00:00（北京时间 08:00）自动执行正式同步，默认启用增量查询。手动运行 **Actions → OneDrive Sync → Run workflow** 时，`dry_run` 默认勾选，取消后才会写入。`full_scan` 可单独勾选以读取所有页面详情。增量查询无需新增密钥。旧的 `WEBDAV_*` 密钥已不再使用。
 
+### 每月自动提交
+
+`main` 上首次成功的正式同步会由 `github-actions[bot]` 提交仓库根目录的 `sync-status.json`。此后按北京时间计算，从上次记录的日期起，到下月同日才会再次提交。若下月没有对应日期，取该月最后一天。例如 1 月 31 日的下一次记录在 2 月 28 日（闰年为 29 日）。到期当天没有成功同步时，下一次成功的正式同步会补上记录。预览、本地运行和失败的同步都不会生成提交。
+
+文件只记录当次同步的时间、页面数、图片数、上传数、移除数和成功状态。即使图片没有变化，到期也会更新。提交历史对有权读取仓库的人可见。请保留这个文件，删除它会重置计时。
+
+同步任务保持仓库只读权限。独立的 `monthly_commit` 任务使用内置 `GITHUB_TOKEN` 的 [`contents: write` 权限](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idpermissions)，只提交状态文件，无需额外密钥。如果分支保护规则禁止机器人直接推送，提交任务会失败，下一次正式同步会重试。
+
 ### 令牌续期
 
 微软可能在换取访问令牌时签发[新的刷新令牌](https://learn.microsoft.com/entra/identity-platform/refresh-tokens)。从本地文件读入的令牌会在该文件中更新。从环境变量传入时，本地脚本不会改写文件。
@@ -104,4 +112,4 @@ GitHub 托管运行器不会保留本地文件。可以选择以下一种方式�
 python3 -m unittest discover -s tests -v
 ```
 
-测试使用模拟数据，无需真实凭据。覆盖 OAuth、Notion 限流、分页与超时重试、Graph 分页、同名覆盖、大文件分块、删除保护和日志追加。
+测试使用模拟数据，无需真实凭据。覆盖 OAuth、Notion 限流、分页与超时重试、Graph 分页、同名覆盖、大文件分块、删除保护、日志追加和月度提交。

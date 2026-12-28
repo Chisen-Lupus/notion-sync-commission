@@ -4,7 +4,9 @@ import io
 import json
 import logging
 import os
+from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -31,9 +33,13 @@ class WorkflowTests(unittest.TestCase):
             "lastModifiedDateTime": "2026-01-01T00:00:00Z" if n < 14 else "2026-01-03T00:00:00Z",
         } for n in range(12, 825)]
         self.files.append({"id": "log", "name": "workflow.log", "file": {"mimeType": "text/plain"}, "size": 4})
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.step_output = temp / "step-output"
+        self.enterContext(patch("monthly_status.STATUS_FILE", temp / "sync-status.json"))
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_ACTIONS": "true", "MS_CLIENT_ID": "test", "MS_TENANT_ID": "common",
             "MS_REFRESH_TOKEN": "testing", "NOTION_TOKEN": "notion-test", "DATABASE_ID": "db",
+            "GITHUB_OUTPUT": str(self.step_output),
         }, clear=True))
         self.enterContext(patch.dict(sys.modules, {
             "PIL": Mock(), "matplotlib": Mock(), "matplotlib.pyplot": Mock(), "numpy": Mock(),
@@ -114,6 +120,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.uploads, [])
         self.assertIsNone(self.log)
         self.assertIsNone(self.index)
+        self.assertFalse(self.step_output.exists())
 
     def test_apply_only_changes_and_append_log(self):
         with patch.object(sys, "argv", ["sync.py", "--apply"]):
@@ -126,6 +133,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.index_writes, 1)
         for value in (b"secret", b"https:", b"page-id", b"notion-test", b"Test_01.png"):
             self.assertNotIn(value, self.index)
+        name, value = self.step_output.read_text().strip().split("=", 1)
+        self.assertEqual(name, "monthly_status")
+        stats = json.loads(value)
+        self.assertTrue(stats.pop("last_sync").endswith("+08:00"))
+        self.assertEqual(stats, {"pages": 1, "images": 824, "uploaded": 13, "removed": 0})
 
     def prepare_previous_sync(self):
         with patch.object(sys, "argv", ["sync.py", "--apply"]):
@@ -137,6 +149,7 @@ class WorkflowTests(unittest.TestCase):
             item["lastModifiedDateTime"] = "2026-01-03T00:00:00Z"
         self.files.append({"id": "index", "name": INDEX_NAME, "file": {}, "size": len(self.index)})
         self.uploads.clear()
+        self.step_output.write_text("")
         self.log = None
         self.index_writes = self.block_requests = 0
 
@@ -166,6 +179,7 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(sys, "argv", ["sync.py", "--dry-run", "--full-scan"]):
             self.assertEqual(sync.main(), 0)
         self.assertEqual((self.block_requests, self.index_writes), (9, 0))
+        self.assertEqual(self.step_output.read_text(), "")
 
     def test_failed_transfer_does_not_advance_index(self):
         self.prepare_previous_sync()
@@ -175,6 +189,7 @@ class WorkflowTests(unittest.TestCase):
                 patch("sync.download_image", side_effect=RuntimeError("Download failed")):
             self.assertEqual(sync.main(), 1)
         self.assertEqual((self.block_requests, self.index_writes), (9, 0))
+        self.assertEqual(self.step_output.read_text(), "")
         with patch.object(sys, "argv", ["sync.py", "--apply"]):
             self.assertEqual(sync.main(), 0)
         self.assertEqual((self.block_requests, self.index_writes), (18, 1))

@@ -15,6 +15,7 @@ from dateutil.parser import isoparse
 import requests
 
 from graph_auth import MicrosoftAuth, configuration
+from monthly_status import report_success
 from notion_index import INDEX_NAME, PageIndex, digest
 from onedrive import OneDrive, encode_name, require_status, session_with_retries
 import settings
@@ -172,7 +173,7 @@ def append_log(drive, existing, contents):
         drive.upload(settings.onedrive_logname, output, existing)
 
 
-def sync(drive, files, images, apply, log):
+def sync(drive, files, images, apply, log, *, page_count=None):
     if not images:
         raise RuntimeError("Refusing to sync an empty source")
     pending = []
@@ -238,7 +239,11 @@ def sync(drive, files, images, apply, log):
         append_log(drive, files.get(log_key), log.getvalue())
     except Exception as error:
         print(f"::warning::OneDrive log update failed. {safe_error(error)}", flush=True)
-    return int(bool(downloads_failed or uploads_failed or deletes_failed))
+    if downloads_failed or uploads_failed or deletes_failed:
+        return 1
+    if page_count is not None:
+        report_success(pages=page_count, images=len(images), uploaded=uploaded, removed=removed)
+    return 0
 
 
 def main():
@@ -270,7 +275,7 @@ def main():
         index = PageIndex(env["DATABASE_ID"])
         index.load(drive, files)
         images = notion_images(env, index, files, args.apply, args.full_scan)
-        result = sync(drive, files, images, args.apply, log)
+        result = sync(drive, files, images, args.apply, log, page_count=len(index.pages))
         if args.apply and result == 0:
             try:
                 index.save(drive)

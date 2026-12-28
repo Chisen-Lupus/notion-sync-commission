@@ -24,6 +24,8 @@ concurrency:
 jobs:
   sync_job:
     runs-on: ubuntu-latest
+    outputs:
+      monthly_status: ${{ steps.sync.outputs.monthly_status }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -38,6 +40,7 @@ jobs:
       - name: Run offline tests
         run: python -m unittest discover -s tests
       - name: Sync Notion images to OneDrive
+        id: sync
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           DATABASE_ID: ${{ secrets.DATABASE_ID }}
@@ -56,3 +59,30 @@ jobs:
             args+=(--full-scan)
           fi
           python sync.py "${args[@]}"
+
+  monthly_commit:
+    needs: sync_job
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || !inputs.dry_run) &&
+      needs.sync_job.outputs.monthly_status != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Commit monthly sync status
+        env:
+          MONTHLY_STATUS: ${{ needs.sync_job.outputs.monthly_status }}
+        run: |
+          python3 monthly_status.py
+          git add -- sync-status.json
+          if git diff --cached --quiet -- sync-status.json; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore: record monthly OneDrive sync status" -- sync-status.json
+          git push origin HEAD:refs/heads/main
