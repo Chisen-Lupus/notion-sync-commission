@@ -111,7 +111,7 @@ class GraphTests(unittest.TestCase):
         self.request.side_effect = [reply(302, Location="https://download.example.invalid/file"),
                                     reply(body=b"old")]
         target = io.BytesIO()
-        self.drive.download_log(remote("log"), target)
+        self.drive.download_file(remote("log"), target)
         self.assertEqual(target.getvalue(), b"old")
         self.assertNotIn("headers", self.request.call_args.kwargs)
 
@@ -124,7 +124,7 @@ class GraphTests(unittest.TestCase):
     def test_interrupted_log_download_does_not_append_partial_data(self):
         self.request.side_effect = [requests.exceptions.ChunkedEncodingError(), reply(body=b"old")]
         target = io.BytesIO()
-        self.drive.download_log(remote("log"), target)
+        self.drive.download_file(remote("log"), target)
         self.assertEqual(target.getvalue(), b"old")
         self.assertEqual(self.request.call_count, 2)
 
@@ -168,7 +168,7 @@ class SyncTests(unittest.TestCase):
 
     def test_upload_before_removing_only_obsolete_images(self):
         self.assertEqual(self.run_sync(), 0)
-        self.assertEqual([c[0] for c in self.drive.method_calls], ["upload", "delete", "download_log", "upload"])
+        self.assertEqual([c[0] for c in self.drive.method_calls], ["upload", "delete", "download_file", "upload"])
         self.drive.delete.assert_called_once_with(self.files["old.png"])
 
     def test_existing_item_is_replaced_by_id_without_predelete(self):
@@ -191,7 +191,7 @@ class SyncTests(unittest.TestCase):
 
     def test_failed_download_skips_cleanup_and_log_read_error_skips_log_write(self):
         self.download.side_effect = requests.ConnectionError("private")
-        self.drive.download_log.side_effect = requests.exceptions.ChunkedEncodingError("private")
+        self.drive.download_file.side_effect = requests.exceptions.ChunkedEncodingError("private")
         self.assertEqual(self.run_sync(), 1)
         self.drive.delete.assert_not_called()
         self.drive.upload.assert_not_called()

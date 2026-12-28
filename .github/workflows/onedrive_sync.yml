@@ -9,6 +9,10 @@ on:
         description: Compare files without uploading or removing anything
         type: boolean
         default: true
+      full_scan:
+        description: Read all Notion pages even if they have not changed
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,9 +46,13 @@ jobs:
           MS_REFRESH_TOKEN: ${{ secrets.MS_REFRESH_TOKEN }}
           GH_SECRETS_TOKEN: ${{ !inputs.dry_run && secrets.GH_SECRETS_TOKEN || '' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          FULL_SCAN: ${{ inputs.full_scan }}
         run: |
+          args=(--apply)
           if [ "$DRY_RUN" = "true" ]; then
-            python sync.py --dry-run
-          else
-            python sync.py --apply
+            args=(--dry-run)
           fi
+          if [ "$FULL_SCAN" = "true" ]; then
+            args+=(--full-scan)
+          fi
+          python sync.py "${args[@]}"

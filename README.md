@@ -50,7 +50,7 @@ python3 sync.py --check
 python3 sync.py --dry-run
 ```
 
-默认模式只比较两端的文件名和修改时间，显示跳过、新增、更新和待移除图片数量。不会写入 OneDrive，授权令牌仍可能在本地更新。
+默认模式预览跳过、新增、更新和待移除图片数量。不会写入 OneDrive，授权令牌仍可能在本地更新。
 
 读取 Notion 时，脚本每处理 50 个页面显示一次进度。遇到超时、限流或临时服务错误时，最多重试当前请求 5 次。若重试后仍无法读完，脚本会在写入 OneDrive 前停止。
 
@@ -61,6 +61,18 @@ python3 sync.py --apply
 ```
 
 文件详情追加到目标目录的 `workflow.log`。如果旧日志读取失败，脚本保留旧文件。终端输出失败环节、HTTP 状态码或异常类型，不输出图片链接和令牌。
+
+### 增量查询
+
+首次成功执行 `--apply` 后，脚本会在同步目录生成 `notion-sync-index.json`，供本地和 GitHub Actions 共用。索引存放页面和图片的标识摘要、编辑时间与扩展名，不保存令牌或下载链接。`--dry-run` 可以读取已有索引，但不会建立或更新索引。图片传输或清理失败时也不会更新索引。
+
+每次仍会分页核对数据库中的页面清单和 OneDrive 中的文件清单，以识别删除、改名和不再符合条件的页面。脚本根据页面的 `last_edited_time` 和输出名判断能否复用图片信息。进度里的 `Fetched` 表示本次读取详情的页面数，`reused` 表示使用索引的页面数。最近两分钟编辑过的页面会再核对一次。正式同步发现文件缺失或需要补传时，也会读取对应页面获取新链接。
+
+更换数据库、调整筛选或命名配置后会重新扫描。索引无法读取时，脚本回退到全量查询，并保留无法识别的同名文件。如果怀疑 Notion 的编辑时间漏掉了变化，可以强制读取全部页面详情。以下命令只做预览，改用 `--apply --full-scan` 才会写入。全量扫描仍会跳过未变化的图片。
+
+```sh
+python3 sync.py --dry-run --full-scan
+```
 
 ## 4. GitHub Actions
 
@@ -75,7 +87,7 @@ python3 sync.py --apply
 | `MS_REFRESH_TOKEN` | 本地登录和验证完成后，从磁盘重新打开 `secrets.env` 复制最新值 |
 | `GH_SECRETS_TOKEN` | 可选，仅用于在正式运行时自动更新仓库的 `MS_REFRESH_TOKEN` |
 
-[工作流](.github/workflows/onedrive_sync.yml) 每日 UTC 00:00（北京时间 08:00）自动执行正式同步。手动运行 **Actions → OneDrive Sync → Run workflow** 默认勾选预览，取消勾选才会写入。建议先手动预览。旧的 `WEBDAV_*` 密钥已不再使用。
+[工作流](.github/workflows/onedrive_sync.yml) 每日 UTC 00:00（北京时间 08:00）自动执行正式同步，默认启用增量查询。手动运行 **Actions → OneDrive Sync → Run workflow** 时，`dry_run` 默认勾选，取消后才会写入。`full_scan` 可单独勾选以读取所有页面详情。增量查询无需新增密钥。旧的 `WEBDAV_*` 密钥已不再使用。
 
 ### 令牌续期
 

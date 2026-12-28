@@ -35,7 +35,7 @@ class QueryTests(unittest.TestCase):
         image = {"type": "image"}
         self.request.side_effect = [
             response(429, {"additional_data": {"retry_after": "9"}}),
-            response(data={"results": [image]}),
+            response(data={"results": [image], "has_more": False}),
         ]
         self.assertEqual(self.query.get_blocks("page", {"type": "image"}), [image])
         self.sleep.assert_called_once_with(9)
@@ -109,6 +109,19 @@ class QueryTests(unittest.TestCase):
                 ]
                 self.assertEqual(method(**kwargs), [{"id": "first"}, {"id": "second"}])
                 self.assertEqual(self.request.call_args.kwargs[argument]["start_cursor"], "cursor")
+
+    def test_incomplete_listing_cannot_be_published_as_current_index(self):
+        self.request.return_value = response(data={"results": [{"id": "partial"}]})
+        with self.assertRaisesRegex(RuntimeError, "Incomplete Notion listing"):
+            self.query.get_pages(database_id="db")
+
+    def test_repeated_cursor_stops_before_using_incomplete_image_list(self):
+        self.request.return_value = response(data={
+            "results": [{"id": "partial"}], "has_more": True, "next_cursor": "repeated",
+        })
+        with self.assertRaisesRegex(RuntimeError, "Invalid Notion pagination"):
+            self.query.get_blocks(page_id="page")
+        self.assertEqual(self.request.call_count, 2)
 
 
 if __name__ == "__main__":

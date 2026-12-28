@@ -2,7 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import io
 import logging
 from pathlib import Path
@@ -15,6 +15,7 @@ from dateutil.parser import isoparse
 import requests
 
 from graph_auth import MicrosoftAuth, configuration
+from notion_index import INDEX_NAME, PageIndex, digest
 from onedrive import OneDrive, encode_name, require_status, session_with_retries
 import settings
 
@@ -22,48 +23,116 @@ import settings
 @dataclass(frozen=True)
 class Image:
     name: str
-    url: str
+    url: str | None
     modified: datetime
+    replaced: bool = False
 
 
-def notion_images(env):
+def up_to_date(image, old):
+    if old is None:
+        return False
+    if old.get("file") is None:
+        raise RuntimeError("A target name conflicts with a folder")
+    return not image.replaced and image.modified <= isoparse(old["lastModifiedDateTime"])
+
+
+def notion_images(env, index, files, apply, full_scan):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "notion-query"))
     from notion_client import Query
 
     query = Query(env["NOTION_TOKEN"])
     with query.session:
-        return collect_images(query, env["DATABASE_ID"])
+        return collect_images(query, env["DATABASE_ID"], index, files, apply, full_scan)
 
 
-def collect_images(query, database_id):
+def read_page(query, page_id, number):
     import notion
 
+    blocks = query.get_blocks(page_id=page_id, filters=settings.block_filters)
+    if not blocks:
+        raise RuntimeError(f"Notion page {number} has no images. Stopping before writes.")
+    urls = notion.get_image_urls(blocks)
+    rows = []
+    for block, url, ext, modified in zip(blocks, urls, notion.get_url_extensions(urls),
+                                         notion.get_block_times(blocks), strict=True):
+        parts = urlsplit(url)
+        if parts.scheme != "https" or modified.tzinfo is None:
+            raise RuntimeError(f"Invalid image metadata on Notion page {number}.")
+        # The block at a filename's ordinal can change when images are reordered.
+        rows.append({"ext": ext, "modified": modified.isoformat(),
+                     "source": digest([block.get("id"), parts.path])})
+    return rows, urls
+
+
+def cached_rows(previous, edited):
+    if not edited or not isinstance(previous, dict) or previous.get("edited") != edited:
+        return None
+    rows = previous.get("images")
+    if not isinstance(rows, list) or not rows:
+        return None
+    try:
+        for row in rows:
+            if not (isinstance(row["ext"], str) and row["ext"] and isinstance(row["source"], str)
+                    and isoparse(row["modified"]).tzinfo is not None):
+                return None
+            encode_name(row["ext"])
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    return rows
+
+
+def page_images(prefix, rows, urls, previous):
+    old_rows = previous.get("images", []) if isinstance(previous, dict) else []
+    for offset, row in enumerate(rows):
+        name = f"{prefix}_{offset + 1:02d}.{row['ext']}"
+        old = old_rows[offset] if isinstance(old_rows, list) and offset < len(old_rows) else None
+        replaced = isinstance(old, dict) and old.get("source") != row["source"]
+        yield Image(name, urls[offset] if urls is not None else None, isoparse(row["modified"]), replaced)
+
+
+def collect_images(query, database_id, index, files, apply=False, full_scan=False):
+    import notion
+
+    # Include the complete, current membership so removed/filtered pages disappear.
+    # Do not trust a minute-rounded edit timestamp while that minute is still recent.
+    stable_before = datetime.now(timezone.utc) - timedelta(minutes=2)
     pages = query.get_pages(database_id=database_id, filters=settings.page_filters)
-    print(f"Reading {len(pages)} Notion pages.", flush=True)
+    print(f"Checking {len(pages)} Notion pages.", flush=True)
     images = {}
+    reused = 0
     for number, page in enumerate(pages, 1):
         title = notion.get_page_title(page, name_property=settings.name_property)
         date = page["properties"][settings.date_property]["date"]["start"].replace("-", "_")
-        blocks = query.get_blocks(page_id=page["id"], filters=settings.block_filters)
-        if not blocks:
-            raise RuntimeError(f"Notion page {number} has no images. Stopping before writes.")
-        urls = notion.get_image_urls(blocks)
-        extensions = notion.get_url_extensions(urls)
-        times = notion.get_block_times(blocks)
-        for index, (url, ext, modified) in enumerate(zip(urls, extensions, times, strict=True), 1):
-            name = f"{date}_{title}_{index:02d}.{ext}"
-            key = name.casefold()
+        prefix = f"{date}_{title}"
+        page_key = digest([page["id"], prefix])
+        edited = page.get("last_edited_time")
+        if edited and isoparse(edited) >= stable_before:
+            edited = None
+        previous = index.previous.get(page_key)
+        rows = None if full_scan else cached_rows(previous, edited)
+        urls = None
+        if rows is not None and apply:
+            # Signed links are short-lived. Fetch fresh links only for repairs.
+            if any(not up_to_date(image, files.get(image.name.casefold()))
+                   for image in page_images(prefix, rows, None, previous)):
+                rows = None
+        if rows is None:
+            rows, urls = read_page(query, page["id"], number)
+        else:
+            reused += 1
+        index.pages[page_key] = {"edited": edited, "images": rows}
+        for image in page_images(prefix, rows, urls, previous):
+            key = image.name.casefold()
             try:
-                encode_name(name)
+                encode_name(image.name)
             except ValueError:
                 raise RuntimeError(f"Notion page {number} has an invalid OneDrive filename.") from None
-            if key in images or key == settings.onedrive_logname.casefold():
+            if key in images or key in (settings.onedrive_logname.casefold(), INDEX_NAME):
                 raise RuntimeError(f"Duplicate output name on Notion page {number}. Stopping before writes.")
-            if urlsplit(url).scheme != "https" or modified.tzinfo is None:
-                raise RuntimeError(f"Invalid image metadata on Notion page {number}.")
-            images[key] = Image(name, url, modified)
+            images[key] = image
         if number % 50 == 0 or number == len(pages):
-            print(f"Notion: {number}/{len(pages)} pages, {len(images)} images.", flush=True)
+            print(f"Notion: {number}/{len(pages)} pages, {len(images)} images. "
+                  f"Fetched {number - reused}, reused {reused} pages.", flush=True)
     if not images:
         raise RuntimeError("No Notion images selected. Stopping before writes.")
     return images
@@ -97,7 +166,7 @@ def safe_error(error):
 def append_log(drive, existing, contents):
     with TemporaryFile() as output:
         if existing is not None:
-            drive.download_log(existing, output)
+            drive.download_file(existing, output)
         output.write(contents.encode("utf-8"))
         output.seek(0)
         drive.upload(settings.onedrive_logname, output, existing)
@@ -109,16 +178,15 @@ def sync(drive, files, images, apply, log):
     pending = []
     for key, image in images.items():
         old = files.get(key)
-        if old is not None:
-            if old.get("file") is None:
-                raise RuntimeError("A target name conflicts with a folder")
-            if image.modified <= isoparse(old["lastModifiedDateTime"]):
-                continue
+        if up_to_date(image, old):
+            continue
+        if apply and not image.url:
+            raise RuntimeError("Missing fresh image URL. Stopping before writes.")
         pending.append((image, old))
 
     log_key = settings.onedrive_logname.casefold()
     obsolete = [item for key, item in files.items()
-                if key not in images and key != log_key
+                if key not in images and key not in (log_key, INDEX_NAME)
                 and (item.get("file") or {}).get("mimeType", "").startswith("image/")]
     skipped = len(images) - len(pending)
     new = sum(old is None for _, old in pending)
@@ -180,6 +248,7 @@ def main():
     mode.add_argument("--check", action="store_true", help="Only test listing the OneDrive folder")
     mode.add_argument("--dry-run", action="store_true", help="Compare metadata without OneDrive writes (default)")
     mode.add_argument("--apply", action="store_true", help="Upload changes, remove obsolete images and append the log")
+    parser.add_argument("--full-scan", action="store_true", help="Refresh all Notion page details")
     args = parser.parse_args()
     log = io.StringIO()
     logging.basicConfig(stream=log, level=logging.INFO, format="%(asctime)s - %(message)s")
@@ -196,7 +265,18 @@ def main():
         print(f"OneDrive folder read successfully. {len(files)} entries.", flush=True)
         if args.check:
             return 0
-        return sync(drive, files, notion_images(env), args.apply, log)
+        if settings.onedrive_logname.casefold() == INDEX_NAME:
+            raise RuntimeError("Log name conflicts with the Notion index")
+        index = PageIndex(env["DATABASE_ID"])
+        index.load(drive, files)
+        images = notion_images(env, index, files, args.apply, args.full_scan)
+        result = sync(drive, files, images, args.apply, log)
+        if args.apply and result == 0:
+            try:
+                index.save(drive)
+            except Exception as error:
+                print(f"::warning::Notion index update failed. {safe_error(error)}", flush=True)
+        return result
     except Exception as error:
         print(f"::error::Sync stopped. {safe_error(error)}", file=sys.stderr)
         return 1

@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 
 import sync
+from notion_index import INDEX_NAME
 from onedrive import DRIVE
 
 
@@ -19,6 +20,10 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.uploads = []
         self.log = None
+        self.index = None
+        self.index_writes = 0
+        self.block_requests = 0
+        self.edited = "2026-01-02T00:00:00Z"
         self.output = io.StringIO()
         self.files = [{
             "id": f"image-{n}", "name": f"2026_01_01_Test_{n:02d}.png", "size": 3,
@@ -52,7 +57,7 @@ class WorkflowTests(unittest.TestCase):
         elif url.hostname == "api.notion.com":
             self.assertEqual(auth, "Bearer notion-test")
             if req.method == "POST":
-                page = {"id": "page-id", "properties": {
+                page = {"id": "page-id", "last_edited_time": self.edited, "properties": {
                     "状态": {"type": "status", "status": {"name": "完成"}},
                     "类型": {"type": "select", "select": {"name": "电绘"}},
                     "Name": {"title": [{"plain_text": "Test"}]},
@@ -60,6 +65,7 @@ class WorkflowTests(unittest.TestCase):
                 }}
                 data = {"results": [page], "has_more": False}
             else:
+                self.block_requests += 1
                 start = int(parse_qs(url.query).get("start_cursor", ["0"])[0])
                 data = {"results": [
                     {"type": "image", "last_edited_time": "2026-01-02T00:00:00Z",
@@ -81,10 +87,15 @@ class WorkflowTests(unittest.TestCase):
                     data["@odata.nextLink"] = DRIVE + f"items/folder/children?start={start+200}"
             elif req.method == "GET" and url.path.endswith("/log/content"):
                 data = b"old\n"
+            elif req.method == "GET" and url.path.endswith("/index/content"):
+                data = self.index
             elif req.method == "PUT":
                 body = req.body.read()
                 if url.path.endswith("/log/content"):
                     self.log = body
+                elif url.path.endswith((f"/{INDEX_NAME}:/content", "/index/content")):
+                    self.index = body
+                    self.index_writes += 1
                 else:
                     self.uploads.append(url.path)
                 data = {"id": "saved", "size": len(body)}
@@ -102,6 +113,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("811 unchanged, 11 new, 2 updates, 0 obsolete", self.output.getvalue())
         self.assertEqual(self.uploads, [])
         self.assertIsNone(self.log)
+        self.assertIsNone(self.index)
 
     def test_apply_only_changes_and_append_log(self):
         with patch.object(sys, "argv", ["sync.py", "--apply"]):
@@ -111,3 +123,58 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(self.log.startswith(b"old\n"))
         self.assertIn(b"uploaded 13", self.log)
         self.assertNotIn(b"secret", self.log)
+        self.assertEqual(self.index_writes, 1)
+        for value in (b"secret", b"https:", b"page-id", b"notion-test", b"Test_01.png"):
+            self.assertNotIn(value, self.index)
+
+    def prepare_previous_sync(self):
+        with patch.object(sys, "argv", ["sync.py", "--apply"]):
+            self.assertEqual(sync.main(), 0)
+        self.assertEqual(self.block_requests, 9)
+        self.files.extend({"id": f"image-{n}", "name": f"2026_01_01_Test_{n:02d}.png",
+                           "size": 3, "file": {"mimeType": "image/png"}} for n in range(1, 12))
+        for item in self.files:
+            item["lastModifiedDateTime"] = "2026-01-03T00:00:00Z"
+        self.files.append({"id": "index", "name": INDEX_NAME, "file": {}, "size": len(self.index)})
+        self.uploads.clear()
+        self.log = None
+        self.index_writes = self.block_requests = 0
+
+    def test_second_run_uses_index_and_skips_all_page_reads_and_index_writes(self):
+        self.prepare_previous_sync()
+        with patch.object(sys, "argv", ["sync.py", "--apply"]):
+            self.assertEqual(sync.main(), 0)
+        self.assertEqual((self.block_requests, self.index_writes, self.uploads), (0, 0, []))
+        self.assertIn("824 unchanged", self.output.getvalue())
+
+    def test_missing_image_refreshes_links_only_during_apply(self):
+        self.prepare_previous_sync()
+        self.files.pop(0)
+        with patch.object(sys, "argv", ["sync.py", "--dry-run"]):
+            self.assertEqual(sync.main(), 0)
+        self.assertEqual((self.block_requests, self.index_writes, self.uploads), (0, 0, []))
+        self.assertIsNone(self.log)
+        self.assertIn("823 unchanged, 1 new", self.output.getvalue())
+        with patch.object(sys, "argv", ["sync.py", "--apply"]):
+            self.assertEqual(sync.main(), 0)
+        self.assertEqual(self.block_requests, 9)
+        self.assertEqual(len(self.uploads), 1)
+        self.assertIn("Test_12.png", self.uploads[0])
+
+    def test_forced_full_scan_ignores_index_without_modifying_it(self):
+        self.prepare_previous_sync()
+        with patch.object(sys, "argv", ["sync.py", "--dry-run", "--full-scan"]):
+            self.assertEqual(sync.main(), 0)
+        self.assertEqual((self.block_requests, self.index_writes), (9, 0))
+
+    def test_failed_transfer_does_not_advance_index(self):
+        self.prepare_previous_sync()
+        self.edited = "2026-01-04T00:00:00Z"
+        self.files.pop(0)
+        with patch.object(sys, "argv", ["sync.py", "--apply"]), \
+                patch("sync.download_image", side_effect=RuntimeError("Download failed")):
+            self.assertEqual(sync.main(), 1)
+        self.assertEqual((self.block_requests, self.index_writes), (9, 0))
+        with patch.object(sys, "argv", ["sync.py", "--apply"]):
+            self.assertEqual(sync.main(), 0)
+        self.assertEqual((self.block_requests, self.index_writes), (18, 1))

@@ -167,20 +167,20 @@ class OneDrive:
         self._request("DELETE", self.item_url(item), headers={"If-Match": item["eTag"]},
                       expected=(204,))
 
-    def download_log(self, item, dest):
-        # A failed read must never cause a truncated log to be uploaded.
+    def download_file(self, item, dest):
+        # Never consume a partial log or index.
         for attempt in range(3):
             try:
                 response = self._request("GET", self.item_url(item) + "/content", expected=(200, 302),
-                                         stage="log download")
+                                         stage="metadata download")
                 if response.status_code == 302:
                     url = response.headers["Location"]
                     if urlsplit(url).scheme != "https":
-                        raise RuntimeError("Invalid log redirect")
+                        raise RuntimeError("Invalid metadata redirect")
                     response = self.session.get(url, timeout=(15, 120))
-                    require_status(response, (200,), "Download log")
+                    require_status(response, (200,), "Download metadata")
                 if len(response.content) != item["size"]:
-                    raise RuntimeError("Incomplete OneDrive log")
+                    raise RuntimeError("Incomplete OneDrive metadata file")
                 dest.write(response.content)
                 return
             except requests.exceptions.ChunkedEncodingError:
